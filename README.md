@@ -4,6 +4,8 @@ ComfyUI node that transposes YuE2 / SheetSage2 ABC. **Vocal** and **Ins** have s
 
 ![comfyui-YUE2-ABC-Transpose node](screenshot.png)
 
+The screenshot drops instruments by 4 semitones (`ins_semitones = -4`) and vocals one octave below that (`vocal_semitones = -16`, which is −4 plus −12).
+
 ## Install
 
 Clone into ComfyUI's custom nodes folder, then restart ComfyUI:
@@ -32,3 +34,5 @@ Quoted chords move with the voice they sit on. The `K:` field is rewritten only 
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+Code written by Grok 4.6.
