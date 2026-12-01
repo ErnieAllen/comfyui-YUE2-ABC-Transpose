@@ -4,6 +4,21 @@ from __future__ import annotations
 
 import re
 
+from .abc_audit import apply_problems, find_problems, format_report, parse_fix_ids
+from .style import (
+    GENRES,
+    INSTRUMENTS,
+    LANGUAGES,
+    MOODS,
+    PERCUSSION,
+    SKIP,
+    TEMPO_HINT,
+    TEMPO_PLACEHOLDER,
+    VOCALS,
+    build_style,
+    choices,
+)
+
 TOKEN = re.compile(
     r'"(?P<chord>[^"\n]*)"|\[K:(?P<key>[^\]\n]+)\]|'
     r"(?P<acc>\^\^|__|\^|_|=)?(?P<note>[A-Ga-gz])"
@@ -74,7 +89,45 @@ def _spell_pc(pc: int, prefer_flats: bool) -> str:
 
 
 def _is_minor_key(key: str) -> bool:
-    return key.endswith("m")
+    return key.endswith("m") and len(key) > 1
+
+
+def _tonic_pc(key: str) -> int:
+    tonic = key[:-1] if _is_minor_key(key) else key
+    return _pc_from_name(tonic)
+
+
+def _tonic_shift(src: str, dst: str) -> int:
+    """Nearest tonic distance in semitones, in -6..+6 (tritone goes up)."""
+    delta = (_tonic_pc(dst) - _tonic_pc(src)) % 12
+    if delta > 6:
+        delta -= 12
+    return delta
+
+
+def _key_label(key: str) -> str:
+    if _is_minor_key(key):
+        return f"{key[:-1]} minor"
+    return f"{key} major"
+
+
+def _key_from_label(label: str) -> str:
+    text = (label or "").strip()
+    if text in KEYS:
+        return text
+    if text.endswith(" minor"):
+        key = text[: -len(" minor")] + "m"
+    elif text.endswith(" major"):
+        key = text[: -len(" major")]
+    else:
+        key = text
+    if key not in KEYS:
+        raise ValueError(f"Unsupported key {label!r}; native YuE2 keys are {', '.join(KEYS)}")
+    return key
+
+
+KEEP_CURRENT = "(keep current)"
+KEY_LABELS = [_key_label(key) for key in KEYS]
 
 
 def _transpose_key(key: str, semitones: int) -> str:
@@ -180,15 +233,27 @@ def _header_key(abc: str) -> str:
     raise ValueError("ABC has no K: field")
 
 
-def _rewrite_key_field(value: str, semitones: int) -> str:
+def _rewrite_key_field(value: str, semitones: int, *, new_key: str | None = None) -> str:
     lead_len = len(value) - len(value.lstrip())
     lead = value[:lead_len]
     parts = value.strip().split(None, 1)
     if not parts:
         return value
-    new = _transpose_key(parts[0], semitones)
+    new = new_key if new_key is not None else _transpose_key(parts[0], semitones)
     extra = f" {parts[1]}" if len(parts) > 1 else ""
     return f"{lead}{new}{extra}"
+
+
+def _write_key_for(
+    state_key: str,
+    semitones: int,
+    rewrite_keys: bool,
+    home_source_key: str | None,
+    home_write_key: str | None,
+) -> str:
+    if rewrite_keys and home_write_key and state_key == home_source_key:
+        return home_write_key
+    return _transpose_key(state_key, semitones) if rewrite_keys else state_key
 
 
 def _process_music(
@@ -197,10 +262,12 @@ def _process_music(
     semitones: int,
     rewrite: bool,
     rewrite_keys: bool,
+    home_source_key: str | None = None,
+    home_write_key: str | None = None,
 ) -> str:
     out = []
     cursor = 0
-    write_key = _transpose_key(state.key, semitones) if rewrite_keys else state.key
+    write_key = _write_key_for(state.key, semitones, rewrite_keys, home_source_key, home_write_key)
     prefer_flats = _prefer_flats(write_key)
     while cursor < len(line):
         ch = line[cursor]
@@ -229,10 +296,10 @@ def _process_music(
             continue
         if key is not None:
             state.set_key(key)
-            write_key = _transpose_key(state.key, semitones) if rewrite_keys else state.key
+            write_key = _write_key_for(state.key, semitones, rewrite_keys, home_source_key, home_write_key)
             prefer_flats = _prefer_flats(write_key)
             if rewrite:
-                emitted = _transpose_key(key, semitones) if rewrite_keys else key
+                emitted = write_key if rewrite_keys else key
                 out.append(f"[K:{emitted}]")
             cursor = match.end()
             continue
@@ -274,22 +341,38 @@ def transpose_abc(
     *,
     semitones: int | None = None,
     apply_to_ins: bool = False,
+    target_key: str | None = None,
 ) -> str:
-    """Shift Vocal and Ins independently. Melody and full (chords + K:) supported."""
+    """Shift Vocal and Ins independently. Melody and full (chords + K:) supported.
+
+    `target_key` retunes both voices to that major/minor: tonic shift plus a
+    rewritten header K:. Inline key changes keep their own mode.
+    """
     if semitones is not None:
         vocal_semitones = int(semitones)
         ins_semitones = int(semitones) if apply_to_ins else 0
     vocal_semitones = int(vocal_semitones)
     ins_semitones = int(ins_semitones)
-    if not abc or (vocal_semitones == 0 and ins_semitones == 0):
+    if not abc:
         return abc
     source_key = _header_key(abc)
+    home_write_key = None
+    if target_key:
+        target_key = _key_from_label(target_key)
+        if target_key == source_key:
+            return abc
+        shift = _tonic_shift(source_key, target_key)
+        vocal_semitones = ins_semitones = shift
+        home_write_key = target_key
+    elif vocal_semitones == 0 and ins_semitones == 0:
+        return abc
     voices = {"vocal": _VoiceState(source_key), "ins": _VoiceState(source_key)}
     current = None
     same_shift = vocal_semitones == ins_semitones
     rewrite_keys = same_shift
     key_semitones = vocal_semitones if rewrite_keys else 0
     shift_for = {"vocal": vocal_semitones, "ins": ins_semitones}
+    force_rewrite = home_write_key is not None
     lines_out = []
     for line in abc.splitlines(keepends=True):
         raw = line[:-1] if line.endswith("\n") else line
@@ -309,8 +392,9 @@ def transpose_abc(
                     st.set_key(orig)
                 if rewrite_keys:
                     indent = raw[: len(raw) - len(stripped)]
+                    forced = home_write_key if orig == source_key and home_write_key else None
                     lines_out.append(
-                        f"{indent}K:{_rewrite_key_field(value, key_semitones)}{newline}"
+                        f"{indent}K:{_rewrite_key_field(value, key_semitones, new_key=forced)}{newline}"
                     )
                 else:
                     lines_out.append(line)
@@ -325,15 +409,108 @@ def transpose_abc(
             lines_out.append(line)
             continue
         amount = shift_for.get(current, 0)
+        do_rewrite = force_rewrite or amount != 0
         rewritten = _process_music(
             raw,
             state,
             amount,
-            rewrite=amount != 0,
+            rewrite=do_rewrite,
             rewrite_keys=rewrite_keys,
+            home_source_key=source_key if home_write_key else None,
+            home_write_key=home_write_key,
         )
-        lines_out.append((rewritten if amount != 0 else raw) + newline)
+        lines_out.append((rewritten if do_rewrite else raw) + newline)
     return "".join(lines_out)
+
+
+def change_key(abc: str, to_key: str) -> str:
+    """Move the song to `to_key` (native major or minor). Both voices shift together."""
+    return transpose_abc(abc, target_key=to_key)
+
+
+class YuE2StyleTags:
+    """Pick skippable YuE2 style fragments and output one style line."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        skip = {"default": SKIP, "tooltip": "Skip this section to omit it from the style line."}
+        return {
+            "required": {
+                "language": (choices(LANGUAGES), {**skip, "tooltip": "Sung language. Skip to omit."}),
+                "genre": (
+                    choices(GENRES),
+                    {**skip, "tooltip": "Genre / subgenre. Only the subgenre is written. Skip to omit."},
+                ),
+                "vocal": (choices(VOCALS), {**skip, "tooltip": "Lead vocal character. Skip to omit."}),
+                "mood": (choices(MOODS), {**skip, "tooltip": "Mood or energy. Skip to omit."}),
+                "percussion": (
+                    choices(PERCUSSION),
+                    {**skip, "tooltip": "Drum kit or percussion. Skip to omit."},
+                ),
+                "extra_percussion": (
+                    choices(PERCUSSION),
+                    {**skip, "tooltip": "Second percussion color. Skip to omit."},
+                ),
+                "instrument_1": (
+                    choices(INSTRUMENTS),
+                    {**skip, "tooltip": "First instrument. Skip to omit."},
+                ),
+                "instrument_2": (
+                    choices(INSTRUMENTS),
+                    {**skip, "tooltip": "Second instrument. Skip to omit."},
+                ),
+                "instrument_3": (
+                    choices(INSTRUMENTS),
+                    {**skip, "tooltip": "Third instrument. Skip to omit."},
+                ),
+                "tempo": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "placeholder": TEMPO_PLACEHOLDER,
+                        "tooltip": TEMPO_HINT,
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("style",)
+    FUNCTION = "run"
+    CATEGORY = "audio/yue2"
+    DESCRIPTION = (
+        "Build a YuE2 style line from language, genre, vocal, mood, percussion, "
+        "instruments, and an optional tempo. Any section set to (skip), and an "
+        "empty tempo, is left out. Wire style into YuE2 Generate ABC or Generate Music."
+    )
+
+    def run(
+        self,
+        language: str = SKIP,
+        genre: str = SKIP,
+        vocal: str = SKIP,
+        mood: str = SKIP,
+        percussion: str = SKIP,
+        extra_percussion: str = SKIP,
+        instrument_1: str = SKIP,
+        instrument_2: str = SKIP,
+        instrument_3: str = SKIP,
+        tempo: str = "",
+    ):
+        style = build_style(
+            language=language,
+            genre=genre,
+            vocal=vocal,
+            mood=mood,
+            percussion=percussion,
+            extra_percussion=extra_percussion,
+            instrument_1=instrument_1,
+            instrument_2=instrument_2,
+            instrument_3=instrument_3,
+            tempo=tempo,
+        )
+        return {"ui": {"text": [style or "(empty style — every section skipped)"]}, "result": (style,)}
 
 
 class YuE2AbcTransposeVocal:
@@ -385,10 +562,140 @@ class YuE2AbcTransposeVocal:
         return (transpose_abc(abc, int(vocal_semitones), int(ins_semitones)),)
 
 
+class YuE2AbcChangeKey:
+    """Change YuE2 ABC to any native major or minor key."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "abc": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "YuE2 / SheetSage2 ABC (melody or full).",
+                    },
+                ),
+                "to_key": (
+                    [KEEP_CURRENT, *KEY_LABELS],
+                    {
+                        "default": KEEP_CURRENT,
+                        "tooltip": (
+                            "Destination key. Default keeps the ABC as-is. After a run, "
+                            "the menu selects the detected K: so you can change it."
+                        ),
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("abc", "detected_key")
+    FUNCTION = "run"
+    CATEGORY = "audio/yue2"
+    DESCRIPTION = (
+        "Change YuE2/SheetSage2 ABC to any native major or minor key. Reads the "
+        "header K: (shown after you queue once). Picking a new key shifts both "
+        "voices by the nearest tonic distance and rewrites K: and chords. "
+        "(keep current) does not transpose."
+    )
+
+    def run(self, abc: str, to_key: str = KEEP_CURRENT):
+        source = abc or ""
+        if not source.strip():
+            return {
+                "ui": {"detected_key": [""], "text": ["No ABC."]},
+                "result": ("", ""),
+            }
+        detected = _header_key(source)
+        label = _key_label(detected)
+        if to_key in (KEEP_CURRENT, "", None):
+            msg = f"Detected {label}. Output unchanged."
+            return {
+                "ui": {"detected_key": [label], "text": [msg]},
+                "result": (source, detected),
+            }
+        target = _key_from_label(to_key)
+        if target == detected:
+            msg = f"Detected {label}. Already in that key."
+            out = source
+        else:
+            out = change_key(source, target)
+            shift = _tonic_shift(detected, target)
+            msg = (
+                f"Detected {label}. Changed to {_key_label(target)} "
+                f"({shift:+d} semitone{'s' if abs(shift) != 1 else ''})."
+            )
+        return {
+            "ui": {"detected_key": [label], "text": [msg]},
+            "result": (out, detected),
+        }
+
+
+class YuE2AbcAudit:
+    """List strophic/register ABC problems and apply selected numbered fixes."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "abc": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "YuE2 / SheetSage2 ABC to inspect.",
+                    },
+                ),
+                "fixes": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": (
+                            "Problem numbers to apply: 1,3 or 1-3 or all. "
+                            "Negative (-2) uses that later verse/chorus as the template "
+                            "for every section of the same kind. Empty lists only."
+                        ),
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("abc", "report")
+    FUNCTION = "run"
+    CATEGORY = "audio/yue2"
+    DESCRIPTION = (
+        "Inspect YuE2/SheetSage2 ABC for hymn-style problems (bass/tenor register "
+        "splits, extra M:1/4 bars, verses/choruses that do not match the first). "
+        "Queue once with fixes empty, read the numbered list on the node, then set "
+        "fixes to those numbers (or all) and queue again. Use -N when the later "
+        "verse/chorus is the good one."
+    )
+
+    def run(self, abc: str, fixes: str = ""):
+        source = abc or ""
+        problems = find_problems(source, transpose_vocal=transpose_abc)
+        selected, warnings = parse_fix_ids(fixes, len(problems))
+        out, apply_warnings = apply_problems(source, problems, selected)
+        warnings.extend(apply_warnings)
+        remaining = (
+            find_problems(out, transpose_vocal=transpose_abc) if selected else problems
+        )
+        report = format_report(problems, selected, warnings, remaining if selected else [])
+        return {"ui": {"text": [report]}, "result": (out, report)}
+
+
 NODE_CLASS_MAPPINGS = {
     "YuE2AbcTransposeVocal": YuE2AbcTransposeVocal,
+    "YuE2AbcChangeKey": YuE2AbcChangeKey,
+    "YuE2AbcAudit": YuE2AbcAudit,
+    "YuE2StyleTags": YuE2StyleTags,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "YuE2AbcTransposeVocal": "comfyui-YUE2-ABC-Transpose",
+    "YuE2AbcChangeKey": "YuE2 ABC Change Key",
+    "YuE2AbcAudit": "YuE2 ABC Audit",
+    "YuE2StyleTags": "YuE2 Style Tags",
 }

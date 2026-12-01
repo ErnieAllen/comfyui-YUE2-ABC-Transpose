@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-yue2-abc-transpose"
-description = "Transpose YuE2/SheetSage2 ABC with separate Vocal and Ins semitone amounts. Melody and full (chords) supported."
-version = "1.0.0"
+description = "Transpose YuE2/SheetSage2 ABC, change major/minor key, audit/fix strophic problems, and assemble YuE2 style tags."
+version = "1.4.0"
 license = { text = "MIT" }
 dependencies = []
 
